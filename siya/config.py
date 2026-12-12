@@ -97,6 +97,12 @@ BUDGET = {'usd': 0.002, 'secs': 6}
 # Denied commands (hard blocks)
 DENIED_COMMANDS = ('rm', 'rmdir', 'sudo', 'dd', 'diskutil', 'shutdown', 'reboot', 'halt', 'git push', 'srm')
 
+# Safe commands that don't need approval
+SAFE_OUT = ('ls', 'cat', 'head', 'tail', 'grep', 'find', 'stat', 'file', 'which', 'pwd', 'echo', 'printf', 'date', 'wc', 'sort', 'uniq', 'cut', 'awk', 'sed', 'tr', 'basename', 'dirname', 'readlink', 'realpath', 'test', '[')
+
+# Agent read-only commands for permissions
+AGENT_READS = ('ls', 'cat', 'head', 'tail', 'grep', 'find', 'stat', 'file', 'which', 'pwd', 'echo', 'printf', 'date', 'wc', 'sort', 'uniq', 'cut', 'awk', 'sed', 'tr', 'basename', 'dirname', 'readlink', 'realpath', 'test', '[')
+
 # Runnable file extensions
 RUNNABLE_EXTS = ('.command', '.tool', '.terminal', '.sh', '.zsh', '.bash', '.app', '.workflow', '.action', '.jar', '.fileloc')
 APP_DIRS = ('/Applications/', '/System/Applications/', os.path.join(HOME, 'Applications') + '/')

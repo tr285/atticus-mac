@@ -9,6 +9,10 @@ import subprocess
 import tempfile
 import shlex
 import fcntl
+import signal
+import shutil
+import atexit
+from abc import ABC, abstractmethod
 from typing import Dict, List, Optional, Any, Callable
 from pathlib import Path
 from dataclasses import dataclass, field
@@ -16,7 +20,7 @@ from enum import Enum
 
 from siya.config import (
     DIR, ME, APP, agent_gate_dir, request_file, question_path,
-    private_json, ensure_dirs, WORKFLOWS_FILE
+    private_json, ensure_dirs, WORKFLOWS_FILE, DENIED_COMMANDS, RUNNABLE_EXTS
 )
 from siya.memory import get_memory
 
@@ -82,6 +86,8 @@ class AgentTask:
     kept_window: bool = False
     ended: float = 0
     result: str = ''
+    app: str = ''
+    page: Dict = field(default_factory=dict)
     _directory_lost: bool = False
     _model: str = ''
     _user_tools_loaded: bool = False
@@ -98,17 +104,229 @@ class AgentTask:
     _text_version: int = 0
 
 
+class AgentLauncher(ABC):
+    """Abstract base class for agent process launchers."""
+
+    @abstractmethod
+    def launch(self, task: AgentTask, model: str, system_prompt: str, tools: str,
+               env: Dict[str, str], cwd: str) -> Optional[subprocess.Popen]:
+        """Launch the agent process. Returns Popen or None if executable not found."""
+        pass
+
+    @abstractmethod
+    def get_executable_name(self) -> str:
+        """Return the executable name for health checks."""
+        pass
+
+    def is_available(self) -> bool:
+        """Check if launcher executable is available."""
+        return shutil.which(self.get_executable_name()) is not None
+
+
+class ClaudeLauncher(AgentLauncher):
+    """Launcher for Claude Code CLI."""
+
+    def __init__(self, claude_path: Optional[str] = None):
+        self.claude_path = claude_path or os.environ.get('ATTICUS_CLAUDE') or shutil.which('claude')
+
+    def get_executable_name(self) -> str:
+        return 'claude'
+
+    def launch(self, task: AgentTask, model: str, system_prompt: str, tools: str,
+               env: Dict[str, str], cwd: str) -> Optional[subprocess.Popen]:
+        if not self.claude_path:
+            return None
+
+        # Build settings for agent
+        settings = self._build_agent_settings(task)
+
+        # Prepare flags
+        flags = ['--resume', task.session] if task.session else []
+        flags += ['--include-partial-messages', '--no-session-persistence', '--strict-mcp-config']
+        flags += ['--disable-slash-commands']
+
+        # Environment
+        full_env = {**os.environ, **env}
+        full_env.update({
+            'ATTICUS_ASK': task.directory,
+            'ATTICUS_AGENT': task.id,
+            'ATTICUS_HANDS_STATE': os.path.join(task.directory, 'hands.json'),
+            'ATTICUS_FRONT': task.app or '',
+            'ATTICUS_AGENT_PREP': '1' if task.destination == 'meeting' else '0',
+            'CLAUDE_CODE_DISABLE_CLAUDE_MDS': '1',
+            'CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL': '5m',
+        })
+
+        # Remove sensitive keys from agent environment
+        for key in ('ATTICUS_COMMIT', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ATTICUS_REQUEST'):
+            full_env.pop(key, None)
+
+        # Error capture (temp file to avoid deadlock)
+        errors = tempfile.TemporaryFile(mode='w+')
+
+        try:
+            process = subprocess.Popen(
+                [
+                    self.claude_path, '-p',
+                    '--input-format', 'stream-json',
+                    '--model', model,
+                    '--effort', 'low',
+                    '--system-prompt', system_prompt,
+                    '--tools', tools,
+                    '--permission-mode', 'dontAsk',
+                    '--disallowedTools', *DENIED_COMMANDS,
+                    '--settings', json.dumps(settings),
+                    '--setting-sources', '',
+                    '--output-format', 'stream-json',
+                    '--verbose',
+                    *flags
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=errors,
+                text=True,
+                cwd=cwd,
+                start_new_session=True,
+                env=full_env
+            )
+        except BaseException as e:
+            errors.close()
+            raise OSError(f"Failed to launch claude: {e}") from e
+
+        # Attach metadata to process
+        process.ask = task.directory
+        process.errors = errors
+        process.atticus_model = model
+
+        # Register cleanup
+        atexit.register(errors.close)
+        atexit.register(self._stop_process, process)
+
+        return process
+
+    def _build_agent_settings(self, task: AgentTask) -> Dict:
+        """Build Claude settings for agent."""
+        from siya.config import DIR, SAFE_OUT, AGENT_READS
+        import os
+
+        settings = {}
+
+        # Sandbox settings
+        settings['sandbox'] = {
+            'enabled': True,
+            'autoAllowBashIfSandboxed': True,
+            'allowUnsandboxedCommands': True,
+            'excludedCommands': SAFE_OUT,
+            'filesystem': {
+                'denyRead': [os.path.join(DIR, 'agent-gates')],
+                'denyWrite': [os.path.join(DIR, 'agent-gates'), os.path.join(DIR, 'answers')],
+            }
+        }
+
+        # Permissions
+        settings['permissions'] = {
+            'allow': [f'Bash({shlex.join(["/bin/sh", ME])} {c}:*)' for c in AGENT_READS]
+        }
+
+        # Connectors
+        if task.connectors:
+            try:
+                connectors_file = os.path.join(DIR, 'agent-connectors.json')
+                if os.path.exists(connectors_file):
+                    with open(connectors_file) as f:
+                        connectors = json.load(f)
+                    settings['deniedMcpServers'] = [
+                        {'serverName': c['name']}
+                        for c in connectors
+                        if not any(n.startswith(c['prefix']) or n == c['prefix'].rstrip('_')
+                                  for n in task.connectors)
+                    ]
+            except (OSError, ValueError, KeyError):
+                pass
+
+        # Hooks
+        settings['hooks'] = {
+            'PreToolUse': [{
+                'matcher': '.*',
+                'hooks': [{'type': 'command', 'command': f'/bin/sh "{ME}" --gate', 'timeout': 660}]
+            }]
+        }
+
+        return settings
+
+    def _stop_process(self, process: subprocess.Popen):
+        """Stop a process gracefully."""
+        try:
+            process.terminate()
+            process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            process.kill()
+        except Exception:
+            pass
+
+
+class AgentLauncherRegistry:
+    """Registry of available agent launchers."""
+
+    def __init__(self):
+        self._launchers: Dict[str, AgentLauncher] = {}
+        self._default: Optional[str] = None
+
+    def register(self, name: str, launcher: AgentLauncher, default: bool = False):
+        """Register a launcher."""
+        self._launchers[name] = launcher
+        if default or self._default is None:
+            self._default = name
+
+    def get(self, name: str) -> Optional[AgentLauncher]:
+        """Get a launcher by name."""
+        return self._launchers.get(name)
+
+    def get_default(self) -> Optional[AgentLauncher]:
+        """Get the default launcher."""
+        if self._default:
+            return self._launchers.get(self._default)
+        # Return first available
+        for launcher in self._launchers.values():
+            if launcher.is_available():
+                return launcher
+        return None
+
+    def list_available(self) -> List[str]:
+        """List names of available launchers."""
+        return [name for name, launcher in self._launchers.items() if launcher.is_available()]
+
+
+# Global launcher registry
+_launcher_registry: Optional[AgentLauncherRegistry] = None
+
+
+def get_launcher_registry() -> AgentLauncherRegistry:
+    """Get the global launcher registry."""
+    global _launcher_registry
+    if _launcher_registry is None:
+        _launcher_registry = AgentLauncherRegistry()
+        # Register default Claude launcher
+        _launcher_registry.register('claude', ClaudeLauncher(), default=True)
+    return _launcher_registry
+
+
+def register_launcher(name: str, launcher: AgentLauncher, default: bool = False):
+    """Register a custom launcher."""
+    get_launcher_registry().register(name, launcher, default)
+
+
 class AgentRuntime:
     """Manages background agent lifecycle."""
 
-    def __init__(self, emit: Callable = None, launch: Callable = None):
+    def __init__(self, emit: Callable = None, launcher_name: str = None):
         self.emit = emit or (lambda event: print(json.dumps(event, ensure_ascii=False), flush=True))
-        self.launch = launch or self._default_launch
+        self.launcher_name = launcher_name
         self.tasks: Dict[str, AgentTask] = {}
         self.processes: Dict[str, subprocess.Popen] = {}
         self.inputs: Dict[str, threading.Lock] = {}
         self.outstanding: Dict[str, int] = {}
-        self.offers: Set[str] = set()
+        self.offers: set = set()
         self.lock = threading.RLock()
         self.idle_task: Optional[AgentTask] = None
         self.idle_at: float = 0
@@ -123,10 +341,64 @@ class AgentRuntime:
         # Load existing tasks
         self._load_tasks()
 
-    def _default_launch(self, row: AgentTask) -> Optional[subprocess.Popen]:
-        """Default launch using Claude Code."""
-        model = row.get('_model') or row.get('model') or 'sonnet'
-        return start_claude(model, row)
+    def _get_launcher(self) -> Optional[AgentLauncher]:
+        """Get the configured launcher."""
+        registry = get_launcher_registry()
+        if self.launcher_name:
+            return registry.get(self.launcher_name)
+        return registry.get_default()
+
+    def _default_launch(self, task: AgentTask) -> Optional[subprocess.Popen]:
+        """Default launch using configured launcher."""
+        launcher = self._get_launcher()
+        if not launcher:
+            return None
+
+        # Get model for this task
+        model = task._model or task.model or 'sonnet'
+
+        # Build system prompt
+        system_prompt = self._build_system_prompt(task)
+
+        # Determine tools
+        tools = self._get_agent_tools(task)
+
+        # Environment
+        env = {}
+
+        # Working directory
+        cwd = task.directory
+
+        return launcher.launch(task, model, system_prompt, tools, env, cwd)
+
+    def _build_system_prompt(self, task: AgentTask) -> str:
+        """Build system prompt for agent."""
+        from siya.config import DIR
+        import os
+
+        # Base system prompt (simplified from atticus.py)
+        base = f"""You are a background agent running on macOS. Your working directory is {task.directory}.
+
+You have access to tools for file operations, web search, and system commands.
+Use the approval gate for risky operations.
+
+Current task: {task.brief}
+Context: {task.context}
+
+Work efficiently and report progress through the protocol.
+"""
+
+        # Add agent-specific additions
+        if task.destination == 'meeting':
+            base += "\nPrepare calendar event for Meeting Copilot. Read-only tools only."
+
+        return base
+
+    def _get_agent_tools(self, task: AgentTask) -> str:
+        """Get tools string for agent."""
+        if task.destination == 'meeting':
+            return 'Read,WebSearch,WebFetch,ToolSearch'
+        return 'Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,Skill,ToolSearch'
 
     def _load_tasks(self):
         """Load tasks from disk on startup."""
@@ -143,6 +415,12 @@ class AgentRuntime:
             try:
                 with open(state_file) as f:
                     data = json.load(f)
+                # Convert status string to enum
+                if 'status' in data and isinstance(data['status'], str):
+                    try:
+                        data['status'] = AgentStatus(data['status'])
+                    except ValueError:
+                        data['status'] = AgentStatus.IDLE
                 task = AgentTask(**data)
                 task.directory = task_dir
                 self.tasks[task_id] = task
@@ -155,7 +433,6 @@ class AgentRuntime:
                 if not task.session:
                     task.session = self._find_session(task.directory)
                 if task.status == AgentStatus.QUEUED:
-                    task.status = AgentStatus.QUEUED
                     task.step = 'Queued'
                 else:
                     task.status = AgentStatus.QUEUED
@@ -347,6 +624,7 @@ class AgentRuntime:
 
                 # Handle focus
                 focus_file = os.path.join(agent_gate_dir(task.directory), 'focus-requested')
+                words = evidence if evidence is not None else (initial or task.brief)
                 if words and re.search(r'\b(background|behind)\b', words, re.I):
                     try:
                         os.remove(focus_file)
@@ -449,6 +727,10 @@ class AgentRuntime:
             except Exception as e:
                 self.finish(task, AgentStatus.FAILED, str(e))
 
+    def _asks_front(self, words: str) -> bool:
+        """Check if words indicate front focus needed."""
+        return bool(re.search(r'\b(show|open|bring|front)\b', words, re.I))
+
     def _send(self, task: AgentTask, text: str):
         """Send a message to the task's process."""
         if task._directory_lost or not os.path.isdir(task.directory):
@@ -477,7 +759,7 @@ class AgentRuntime:
 
         process = self.launch(task)
         if not process:
-            raise OSError('Claude is not installed')
+            raise OSError('Agent launcher not available (claude not installed)')
 
         self.processes[task.id] = process
         self.inputs[task.id] = threading.Lock()
@@ -831,9 +1113,6 @@ class AgentRuntime:
         if asking and picked:
             self.command({'action': 'answer', 'id': task.id, 'question': pending['_a'], 'answer': picked})
 
-    # ... Additional helper methods would go here
-    # (abbreviated for space - full implementation would include all the helper methods from atticus.py)
-
     def _stop_process(self, task_id: str):
         process = self.processes.pop(task_id, None)
         if process:
@@ -889,7 +1168,6 @@ class AgentRuntime:
         elif action == 'answer':
             # Handle question answer
             pass
-        # ... other commands
 
     def tick(self):
         """Periodic maintenance."""
