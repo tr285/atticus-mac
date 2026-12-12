@@ -9882,6 +9882,162 @@ def feedback(data):
             'url': 'https://github.com/SaarthurR/atticus-mac/issues/new?' + urllib.parse.urlencode({'title': 'Atticus feedback', 'body': body})}
 
 
+def siya_cli(subargs):
+    """SIYA integration CLI commands."""
+    import json
+    import sys
+    import os
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+    # Lazy import to avoid circular deps
+    from siya.providers import get_registry, create_provider_from_config
+    from siya.memory import get_memory
+    from siya.core.orchestrator import get_orchestrator
+    from siya.agents.runtime import get_agent_runtime
+    from siya.config import PREFS_FILE
+
+    def ensure_providers():
+        """Ensure provider registry is populated from settings."""
+        registry = get_registry()
+        if registry.list_providers():
+            return  # Already populated
+
+        # Load settings and register providers
+        try:
+            with open(PREFS_FILE) as f:
+                prefs = json.load(f)
+        except (OSError, ValueError):
+            prefs = {}
+
+        # Register NVIDIA NIM if configured
+        if prefs.get('nimApiKey') or prefs.get('nimBaseUrl'):
+            nim_config = {
+                'type': 'nvidia-nim',
+                'nim_api_key': prefs.get('nimApiKey', ''),
+                'base_url': prefs.get('nimBaseUrl', 'https://integrate.api.nvidia.com/v1'),
+                'organization': prefs.get('nimOrganization', ''),
+            }
+            adapter = create_provider_from_config(nim_config)
+            if adapter:
+                registry.register('nvidia-nim', adapter)
+
+        # Register custom server
+        if prefs.get('apiBase'):
+            custom_config = {
+                'type': 'anthropic',
+                'base_url': prefs['apiBase'],
+                'api_key': prefs.get('apiKey', ''),
+                'model': prefs.get('apiModel', ''),
+            }
+            adapter = create_provider_from_config(custom_config)
+            if adapter:
+                registry.register('custom', adapter)
+
+        # Register local servers
+        from siya.providers import LocalModelAdapter
+        for server in LocalModelAdapter.discover_servers():
+            local_config = {
+                'type': 'local',
+                'server_name': server['name'].lower().replace(' ', '-'),
+                'base_url': server['base'],
+                'api_key': '',
+            }
+            adapter = create_provider_from_config(local_config)
+            if adapter:
+                registry.register(f'local-{server["name"].lower()}', adapter)
+
+        # Register default Anthropic (Claude Code)
+        from siya.providers import AnthropicCompatibleAdapter
+        import os as _os
+        registry.register('anthropic', AnthropicCompatibleAdapter({
+            'base_url': 'https://api.anthropic.com',
+            'api_key': _os.environ.get('ANTHROPIC_API_KEY', ''),
+        }))
+
+        # Register mock provider for testing (always available)
+        from siya.providers import MockProvider
+        registry.register('mock', MockProvider({}))
+
+    if not subargs:
+        print(json.dumps({'error': 'Usage: --siya <command> [args...]', 'commands': [
+            'providers', 'provider-health [name]', 'models list',
+            'memory search <query>', 'memory add <content>',
+            'chat <task>', 'agent start <title> <brief>',
+            'agent list', 'agent cancel <id>'
+        ]}))
+        return
+
+    cmd = subargs[0]
+
+    if cmd == 'providers':
+        ensure_providers()
+        registry = get_registry()
+        print(json.dumps({'providers': registry.list_providers()}))
+        return
+
+    if cmd == 'provider-health':
+        ensure_providers()
+        registry = get_registry()
+        name = subargs[1] if len(subargs) > 1 else registry.default_provider
+        provider = registry.get(name)
+        if not provider:
+            print(json.dumps({'error': f'Provider not found: {name}'}))
+            return
+        import asyncio
+        health = asyncio.run(provider.health_check())
+        print(json.dumps({'provider': name, 'healthy': health.healthy, 'latency_ms': health.latency_ms, 'error': health.error, 'model_count': health.model_count}))
+        return
+
+    if cmd == 'models' and len(subargs) > 1 and subargs[1] == 'list':
+        ensure_providers()
+        registry = get_registry()
+        models = registry.list_models()
+        print(json.dumps({'models': [{'id': m.id, 'name': m.name, 'provider': m.provider, 'modalities': m.modalities} for m in models]}))
+        return
+
+    if cmd == 'memory' and len(subargs) > 1:
+        memory = get_memory()
+        subcmd = subargs[1]
+        if subcmd == 'search':
+            query = ' '.join(subargs[2:])
+            results = memory.semantic.search_hybrid(query, limit=10)
+            print(json.dumps({'results': [{'id': r.id, 'content': r.content[:500], 'source': r.source, 'metadata': r.metadata} for r in results]}))
+            return
+        if subcmd == 'add':
+            content = ' '.join(subargs[2:])
+            entry_id = memory.semantic.add(content, 'manual', {'cli': True})
+            print(json.dumps({'id': entry_id, 'status': 'added'}))
+            return
+
+    if cmd == 'chat' and len(subargs) > 1:
+        task = ' '.join(subargs[1:])
+        orchestrator = get_orchestrator()
+        result = orchestrator.process_request(task)
+        print(json.dumps(result, ensure_ascii=False))
+        return
+
+    if cmd == 'agent' and len(subargs) > 1:
+        runtime = get_agent_runtime()
+        subcmd = subargs[1]
+        if subcmd == 'start':
+            title = subargs[2] if len(subargs) > 2 else 'Task'
+            brief_text = ' '.join(subargs[3:]) if len(subargs) > 3 else title
+            brief = {'title': title, 'brief': brief_text}
+            task = runtime.prepare(brief)
+            print(json.dumps({'id': task.id, 'title': task.title, 'status': task.status.value}))
+            return
+        if subcmd == 'list':
+            tasks = [{'id': t.id, 'title': t.title, 'status': t.status.value, 'step': t.step, 'created': t.created} for t in runtime.tasks.values()]
+            print(json.dumps({'agents': tasks}))
+            return
+        if subcmd == 'cancel' and len(subargs) > 2:
+            runtime.cancel(subargs[2])
+            print(json.dumps({'status': 'cancelled', 'id': subargs[2]}))
+            return
+
+    print(json.dumps({'error': f'Unknown SIYA command: {cmd}'}))
+
+
 def main():
     args = sys.argv[1:]
     if args == ['--gesture']:
@@ -10021,6 +10177,10 @@ def main():
         return print(json.dumps({'list': [{'slug': m['slug'], 'name': m['name']} for m in codex_models()]}))
     if args == ['--local-servers']:
         return print(json.dumps(local_servers()))
+
+    # SIYA integration commands (non-breaking, additive)
+    if args[:1] == ['--siya']:
+        return siya_cli(args[1:])
     if args[:1] == ['--set'] and len(args) == 3:
         return set_switch(args[1], args[2].lower())
     if args[:1] == ['--need'] and len(args) > 1:   # an agent asks for setup that would help: --need <kind> "<why>" [app] [--do]
